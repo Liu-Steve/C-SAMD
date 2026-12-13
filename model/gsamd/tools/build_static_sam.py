@@ -23,6 +23,10 @@ def parse_args():
         "--sam_path", type=str, default="~/program/GSAM-Decoding/local_cache/gsamd_test"
     )
     parser.add_argument(
+        "--output_name", type=str, default=None,
+        help="output filename, e.g. static_data_gsam_1.pb (single build only)",
+    )
+    parser.add_argument(
         "--use_gsam", action=argparse.BooleanOptionalAction, default=True
     )
     parser.add_argument(
@@ -48,7 +52,10 @@ def parse_args():
         action="store_true",
         help="build unordered, lazy thresholds 1..5, and int32 suffix-map variants",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.output_name and args.build_map_ablation:
+        parser.error("--output_name requires a single build")
+    return args
 
 
 def resolve_map_type(args):
@@ -94,7 +101,7 @@ def main():
         batch_tokens.append([i])
 
     sam_path = os.path.expanduser(args.sam_path)
-    os.makedirs(os.path.dirname(sam_path), exist_ok=True)
+    os.makedirs(sam_path, exist_ok=True)
     configs = (
         [("unordered", 1)]
         + [("lazy", threshold) for threshold in range(1, 6)]
@@ -113,11 +120,8 @@ def main():
             map_type=map_type,
             lazy_threshold=lazy_threshold,
         )
-        if not args.build_map_ablation and args.map_type is None and lazy_threshold == 1:
-            file_name = (
-                f"static_data_{'gsam' if args.use_gsam else 'sam'}_"
-                f"{'small' if args.use_small_dict else 'normal'}_dict.pb"
-            )
+        if not args.build_map_ablation:
+            file_name = args.output_name or f"static_data_{'gsam' if args.use_gsam else 'sam'}.pb"
         else:
             file_name = (
                 f"static_data_{'gsam' if args.use_gsam else 'sam'}_"

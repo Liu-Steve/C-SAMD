@@ -2,6 +2,9 @@
 
 This repository is the reference implementation of **Compact SAM Decoding:
 Space-Efficient Suffix Automata for Retrieval-Based Speculative Decoding**.
+
+🎉 Our paper has been accepted to **AAAI 2027**!
+
 C-SAMD keeps the online retrieval and target-model verification procedure of
 SAM Decoding (SAMD), while replacing the large static suffix-automaton index
 with:
@@ -66,7 +69,7 @@ conda activate csamd
 pip install -r requirements.txt
 
 python model/gsamd/setup.py build_ext --inplace
-pytest -q tests/test_gsamd.py
+python -m pytest -q tests/test_gsamd.py
 ```
 
 `protobuf==3.19.0` and `pybind11==3.0.1` are intentional compatibility pins.
@@ -139,7 +142,6 @@ git clone https://huggingface.co/datasets/iamtarun/python_code_instructions_18k_
 
 python -m tools.prepare_prompts \
   --model_name /path/to/models/vicuna-7b-v1.3 \
-  --cutoff_len 1024 \
   --prompt_template_name vicuna
 
 CUDA_VISIBLE_DEVICES=0 python -m tools.gen_response \
@@ -157,11 +159,10 @@ Then build the full C-SAMD index:
 ```bash
 cd /path/to/GSAM-Decoding
 
-python model/gsamd/tools/build_static_sam.py \
+python -m model.gsamd.tools.build_static_sam \
   --tokenizer_path /path/to/models/vicuna-7b-v1.3 \
   --sam_data_path /path/to/SAM-Decoding/sam_data/sam_dialogues \
   --sam_path local_cache/gsamd \
-  --cutoff_len 2048 \
   --n_predicts 40 \
   --use_gsam \
   --map_type lazy_int32 \
@@ -169,9 +170,12 @@ python model/gsamd/tools/build_static_sam.py \
 ```
 
 This produces
-`local_cache/gsamd/static_data_gsam_lazy_suffix_int32_t1.pb`. To construct the
-logical SAM rather than GSAM control, add `--no-use_gsam`. To build the full
-transition-container ablation, add `--build_map_ablation`; the same serialized
+`local_cache/gsamd/static_data_gsam.pb`. To construct the
+logical SAM control, replace `--use_gsam` with `--no-use_gsam`; this produces
+`local_cache/gsamd/static_data_sam.pb`. To build the full
+transition-container ablation, add `--build_map_ablation`, which writes a named
+file for each container configuration. Use `--output_name` to choose a filename
+for a single build. The same serialized
 logical automaton may also be loaded with a different runtime map using
 `--samd_map_type` and `--samd_lazy_threshold`.
 
@@ -190,19 +194,19 @@ fresh processes with the same tokenizer, dialogue corpus, and machine:
 mkdir -p logs/build_cost local_cache/build_cost
 for run in 1 2 3 4 5; do
   /usr/bin/time -v -o "logs/build_cost/sam_stl_${run}.time" \
-    python model/gsamd/tools/build_static_sam.py \
+    python -m model.gsamd.tools.build_static_sam \
       --tokenizer_path /path/to/models/vicuna-7b-v1.3 \
       --sam_data_path /path/to/SAM-Decoding/sam_data/sam_dialogues \
       --sam_path "local_cache/build_cost/sam_stl_${run}" \
-      --cutoff_len 2048 --n_predicts 40 \
+      --n_predicts 40 \
       --no-use_gsam --map_type unordered
 
   /usr/bin/time -v -o "logs/build_cost/gsam_lazy_oa_${run}.time" \
-    python model/gsamd/tools/build_static_sam.py \
+    python -m model.gsamd.tools.build_static_sam \
       --tokenizer_path /path/to/models/vicuna-7b-v1.3 \
       --sam_data_path /path/to/SAM-Decoding/sam_data/sam_dialogues \
       --sam_path "local_cache/build_cost/gsam_lazy_oa_${run}" \
-      --cutoff_len 2048 --n_predicts 40 \
+      --n_predicts 40 \
       --use_gsam --map_type lazy_int32 --lazy_threshold 1
 done
 ```
@@ -229,9 +233,23 @@ python scripts/sample_sam_dialogues.py \
   --seed 42
 ```
 
-Build each subset with the same `build_static_sam.py` options shown above,
-changing only `--sam_data_path` and `--sam_path`. Evaluate every resulting
-index against the autoregressive baseline in each of the three
+Build the subsets with the same settings as the full index:
+
+```bash
+for percent in 1 5 10 50; do
+  python -m model.gsamd.tools.build_static_sam \
+    --tokenizer_path /path/to/models/vicuna-7b-v1.3 \
+    --sam_data_path "/path/to/corpus-subsets/sam_dialogues_${percent}" \
+    --sam_path local_cache/gsamd \
+    --output_name "static_data_gsam_${percent}.pb" \
+    --n_predicts 40 --use_gsam --map_type lazy_int32 --lazy_threshold 1
+done
+```
+
+Each subset produces
+`local_cache/gsamd/static_data_gsam_<percent>.pb`.
+The 100% condition uses `local_cache/gsamd/static_data_gsam.pb`.
+Evaluate every resulting index against the autoregressive baseline in each of the three
 `spec_bench_7b_percent_<run>` directories. This keeps corpus membership fixed
 across repetitions and varies only the end-to-end timing run.
 
@@ -251,7 +269,7 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH="$PWD" python -m evaluation.inference_gsamd \
   --samd_len_threshold 5 \
   --samd_len_bias 5 \
   --attn_implementation sdpa \
-  --static_sam_path local_cache/gsamd/static_data_gsam_lazy_suffix_int32_t1.pb \
+  --static_sam_path local_cache/gsamd/static_data_gsam.pb \
   --samd_map_type lazy_int32 \
   --samd_lazy_threshold 1
 ```
@@ -348,8 +366,10 @@ python scripts/generate_experiment_artifacts.py \
   --tables-only
 ```
 
-The default refresh inputs are `local_cache/gsamd/static_data_sam.pb` and
-`static_data_gsam_{1,5,10,50}.pb` plus `static_data_gsam.pb`. Override a path
+The default refresh inputs are
+`local_cache/gsamd/static_data_sam.pb`,
+`local_cache/gsamd/static_data_gsam.pb`, and
+`local_cache/gsamd/static_data_gsam_{1,5,10,50}.pb`. Override a path
 with repeated `--degree-index NAME=PATH`, where `NAME` is `sam-100` or one of
 `gsam-1`, `gsam-5`, `gsam-10`, `gsam-50`, and `gsam-100`. A normal cached
 `--tables-only` run completes without loading the multi-GB protobuf files. The
@@ -359,6 +379,12 @@ and is the only paper table not produced by this script.
 The script uses sample standard deviation (`ddof=1`) across the three runs.
 Raw JSONL, per-run CSV, and the exact command line should be retained when
 reporting results.
+
+## Index analysis
+
+See [scripts/index_analysis](scripts/index_analysis/README.md) for EOS and
+outdegree statistics, single-source SAM/GSAM builds, loaded-index memory
+measurement, and common-prefix ablations, with commands and input formats.
 
 ## Expected headline results
 
@@ -390,3 +416,8 @@ This repository retains components from
 [SAM-Decoding](https://github.com/hyx1999/SAM-Decoding), and the comparison
 methods integrated by those projects. See `LICENSE` and the upstream
 repositories for their respective terms.
+
+We also thank the authors of
+[Cacheback](https://github.com/zyma98/Spec-Bench) for their Spec-Bench
+implementation, including the Cacheback baseline, TokenRecycling cache-reset
+fix, and multi-GPU tensor-placement fix used in this repository.
