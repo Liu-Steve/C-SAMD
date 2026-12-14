@@ -111,6 +111,133 @@ def configure_matplotlib() -> None:
     )
 
 
+# Native single-column size: include at 3.5 inches (or wider) to retain >=9 pt.
+def configure_paper_matplotlib() -> None:
+    import matplotlib as mpl
+    from matplotlib import font_manager
+
+    # Fail instead of silently substituting a different font.
+    font_manager.findfont("Times New Roman", fallback_to_default=False)
+    configure_matplotlib()
+    mpl.rcParams.update({
+        "font.family": "Times New Roman",
+        "font.size": 9,
+        "axes.titlesize": 10,
+        "axes.labelsize": 9,
+        "xtick.labelsize": 9,
+        "ytick.labelsize": 9,
+        "legend.fontsize": 9,
+        # save_paper_pdf converts the ASCII text to simple embedded TrueType
+        # fonts, avoiding both Type 3 and CID / Identity-H in the final PDF.
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+        "text.usetex": False,
+        "axes.formatter.use_mathtext": False,
+    })
+
+
+def save_paper_pdf(fig, output: Path) -> None:
+    """Embed Times TrueType subsets with single-byte, copyable ASCII text.
+
+    Matplotlib emits Type 0 / Identity-H wrappers for TrueType. These plots
+    use ASCII only, so the same font program, widths and text positions can
+    be represented as simple TrueType fonts with explicit Unicode mappings.
+    Requires pypdf; no font outlines or rasterized text are substituted.
+    """
+    import io
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import (
+        ArrayObject, ByteStringObject, ContentStream, DecodedStreamObject,
+        DictionaryObject, NameObject, NumberObject,
+    )
+
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="pdf")
+    reader = PdfReader(buffer)
+    page = reader.pages[0]
+    fonts = page["/Resources"]["/Font"]
+    converted = set()
+    for name, reference in list(fonts.items()):
+        font = reference.get_object()
+        if font["/Subtype"] != "/Type0":
+            raise ValueError(f"Unexpected paper font: {font}")
+        descendant = font["/DescendantFonts"][0].get_object()
+        descriptor = descendant["/FontDescriptor"]
+        if "/FontFile2" not in descriptor:
+            raise ValueError("Paper figures require embedded TrueType fonts")
+        widths = {}
+        entries = iter(descendant["/W"])
+        for first in entries:
+            second = next(entries)
+            if isinstance(second, ArrayObject):
+                widths.update({int(first) + i: width for i, width in enumerate(second)})
+            else:
+                width = next(entries)
+                widths.update({code: width for code in range(int(first), int(second) + 1)})
+        if any(code < 32 or code > 126 for code in widths):
+            raise ValueError("Simple paper PDF export supports printable ASCII only")
+        first, last = min(widths), max(widths)
+        unicode_map = DecodedStreamObject()
+        pairs = "\n".join(f"<{code:02X}> <{code:04X}>" for code in widths)
+        unicode_map.set_data((
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+            "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+            "/CMapName /PaperASCII def\n/CMapType 2 def\n"
+            "1 begincodespacerange\n<00> <7F>\nendcodespacerange\n"
+            f"{len(widths)} beginbfchar\n{pairs}\nendbfchar\n"
+            "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+        ).encode("ascii"))
+        fonts[name] = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/TrueType"),
+            NameObject("/BaseFont"): font["/BaseFont"],
+            NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+            NameObject("/FirstChar"): NumberObject(first),
+            NameObject("/LastChar"): NumberObject(last),
+            NameObject("/Widths"): ArrayObject([
+                widths.get(code, NumberObject(0)) for code in range(first, last + 1)
+            ]),
+            NameObject("/FontDescriptor"): descriptor,
+            NameObject("/ToUnicode"): unicode_map,
+        })
+        converted.add(name)
+
+    def single_byte(value):
+        raw = value if isinstance(value, bytes) else value.original_bytes
+        text = raw.decode("utf-16-be")
+        if any(not 32 <= ord(char) <= 126 for char in text):
+            raise ValueError("Non-ASCII text in paper figure")
+        return ByteStringObject(text.encode("ascii"))
+
+    content = ContentStream(page.get_contents(), reader)
+    current_font = None
+    for operands, operator in content.operations:
+        if operator == b"Tf":
+            current_font = operands[0]
+        elif current_font in converted:
+            if operator == b"Tj":
+                operands[0] = single_byte(operands[0])
+            elif operator == b"TJ":
+                operands[0] = ArrayObject([
+                    single_byte(value) if isinstance(value, (str, bytes)) else value
+                    for value in operands[0]
+                ])
+    page[NameObject("/Contents")] = content
+    writer = PdfWriter()
+    writer.add_page(page)
+    # Check the serialized output before replacing an existing paper figure.
+    result = io.BytesIO()
+    writer.write(result)
+    checked = PdfReader(io.BytesIO(result.getvalue()))
+    for reference in checked.pages[0]["/Resources"]["/Font"].values():
+        font = reference.get_object()
+        if font["/Subtype"] != "/TrueType" or font.get("/Encoding") != "/WinAnsiEncoding":
+            raise ValueError("Invalid final paper font")
+    if not checked.pages[0].extract_text().strip():
+        raise ValueError("Paper figure text is not extractable")
+    output.write_bytes(result.getvalue())
+
+
 def bytes_to_gb(value: float) -> float:
     return value / 1_000_000_000
 
@@ -614,7 +741,7 @@ def generate_lazy_threshold_speedup_table(summary: pd.DataFrame) -> None:
     write_text(GENERATED_DIR / "lazy_threshold_speedup.tex", table)
 
 def plot_memory_speed(summary: pd.DataFrame, output: Path, dpi: int, title: str = "Memory-Speed Trade-off") -> None:
-    configure_matplotlib()
+    configure_paper_matplotlib()
     import matplotlib.pyplot as plt
     from matplotlib.offsetbox import AnnotationBbox, OffsetImage
     from PIL import Image
@@ -630,25 +757,22 @@ def plot_memory_speed(summary: pd.DataFrame, output: Path, dpi: int, title: str 
         "samd-origin": "#6B7280",
         "csam-gsamd-lazy_int32-t1": "#D62728",
     }
-    markers = {
-        "csam-gsamd-lazy_int32-t1": "*",
-        "samd-origin": "D",
+    markers = {"csam-gsamd-lazy_int32-t1": "*", "samd-origin": "D"}
+    sizes = {"csam-gsamd-lazy_int32-t1": 95, "samd-origin": 32}
+    close_methods = [name for name in ("cacheback", "pld-float16", "recycling")
+                     if name in methods]
+    # Separate label lanes keep the three nearly coincident low-memory
+    # measurements readable. Leaders preserve their exact data positions.
+    label_positions = {
+        "lade-level-5-win-7-guess-7-float16": (0.06, 0.24),
+        "rest-temperature-0.0-top_p-0": (0.79, 0.12),
+        "recycling": (0.17, 0.43),
+        "pld-float16": (0.17, 0.56),
+        "cacheback": (0.17, 0.69),
+        "samd-origin": (0.76, 0.88),
+        "csam-gsamd-lazy_int32-t1": (0.47, 0.91),
     }
-    sizes = {
-        "csam-gsamd-lazy_int32-t1": 520,
-        "samd-origin": 120,
-    }
-    label_offsets = {
-        "lade-level-5-win-7-guess-7-float16": (8, -2),
-        "rest-temperature-0.0-top_p-0": (-45, 12),
-        "recycling": (9, -14),
-        "pld-float16": (9, 0),
-        "cacheback": (9, 13),
-        "samd-origin": (-45, 10),
-        "csam-gsamd-lazy_int32-t1": (10, -26),
-    }
-
-    fig, ax = plt.subplots(figsize=(6.8, 4.6), dpi=dpi)
+    fig, ax = plt.subplots(figsize=(3.5, 2.65), dpi=dpi)
     for name in plot_order:
         row = row_for(summary, name)
         memory = bytes_to_gb(row["memory_mean"])
@@ -658,18 +782,22 @@ def plot_memory_speed(summary: pd.DataFrame, output: Path, dpi: int, title: str 
             [memory],
             [speed],
             marker=markers.get(name, "o"),
-            s=sizes.get(name, 105),
+            s=sizes.get(name, 26),
             color=colors[name],
-            edgecolor="black" if is_compact else "white",
-            linewidth=0.9 if is_compact else 1.0,
+            edgecolor="black" if is_compact else "none",
+            linewidth=0.9 if is_compact else 0.8,
             zorder=5 if is_compact else 3,
         )
+        if name in close_methods:
+            continue
         ax.annotate(
             METHOD_LABELS[name],
             (memory, speed),
-            xytext=label_offsets.get(name, (8, 8)),
-            textcoords="offset points",
-            fontsize=16 if is_compact else 14,
+            xytext=label_positions[name],
+            textcoords="axes fraction",
+            fontsize=9,
+            va="center",
+            arrowprops={"arrowstyle": "-", "color": colors[name], "lw": 0.6},
             fontweight="bold" if is_compact else "normal",
             color="#B22222" if is_compact else "black",
             bbox={
@@ -684,54 +812,74 @@ def plot_memory_speed(summary: pd.DataFrame, output: Path, dpi: int, title: str 
 
     memories = [bytes_to_gb(row_for(summary, name)["memory_mean"]) for name in methods]
     speeds = [row_for(summary, name)["overall_mean"] for name in methods]
-    ax.set_ylabel("Overall Speedup", fontsize=16)
-    ax.set_xlabel("Host Memory (GB)", fontsize=16)
-    ax.set_title(title, pad=10, fontsize=17)
+    ax.set_ylabel("Overall Speedup", fontsize=9)
+    ax.set_xlabel("Host Memory (GB)", fontsize=9)
+    ax.set_title(title, pad=10, fontsize=10)
     ax.set_xscale("log")
-    ax.set_xlim(min(memories) * 0.82, max(memories) * 1.12)
-    ax.set_ylim(min(1.15, min(speeds) * 0.96), max(speeds) * 1.06)
+    ax.set_xlim(min(memories) * 0.75, max(memories) * 1.30)
+    ax.set_ylim(min(speeds) * 0.93, max(speeds) * 1.10)
     x_ticks = [1, 2, 5, 10, 20, 50]
     ax.set_xticks(x_ticks)
-    ax.set_xticklabels([str(tick) for tick in x_ticks], fontsize=13)
-    ax.tick_params(axis="y", labelsize=13)
-    arrow = Image.open(PIC_DIR / "arrow.png").convert("RGBA")
-    arrow_data = np.array(arrow)
-    arrow_data[np.all(arrow_data[:, :, :3] > 245, axis=-1), 3] = 0
-    resample = getattr(Image, "Resampling", Image).BICUBIC
-    arrow = Image.fromarray(arrow_data).rotate(45, resample=resample, expand=True)
-    arrow_box = AnnotationBbox(
-        OffsetImage(np.asarray(arrow) / 255.0, zoom=0.55),
-        (0.075, 0.90),
-        xycoords=ax.transAxes,
-        frameon=False,
-        pad=0,
-        box_alignment=(0.5, 0.5),
-    )
-    arrow_box.set_zorder(4)
-    ax.add_artist(arrow_box)
+    ax.set_xticklabels([str(tick) for tick in x_ticks], fontsize=9)
+    ax.tick_params(axis="y", labelsize=9)
+    # Plain text avoids fallback math fonts in log-axis minor labels.
+    from matplotlib.ticker import NullFormatter
+    ax.xaxis.set_minor_formatter(NullFormatter())
     ax.text(
-        0.11,
-        0.77,
-        "Lower memory\nhigher speedup",
-        transform=ax.transAxes,
-        ha="left",
-        va="center",
-        fontsize=14,
-        fontweight="bold",
+        0.03, 0.91, "Lower memory\nhigher speedup",
+        transform=ax.transAxes, ha="left", va="center", fontsize=9,
         color="#B22222",
-        bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.86, "pad": 2.0},
     )
+    # Reuse the original direction artwork, rotated toward lower memory
+    # and higher speedup. The asset itself is left unchanged.
+    arrow = Image.open(PIC_DIR / "arrow.png").convert("RGBA")
+    pixels = np.array(arrow)
+    pixels[np.all(pixels[:, :, :3] > 245, axis=-1), 3] = 0
+    resample = getattr(Image, "Resampling", Image).BICUBIC
+    arrow = Image.fromarray(pixels).rotate(45, resample=resample, expand=True)
+    ax.add_artist(AnnotationBbox(
+        OffsetImage(np.asarray(arrow), zoom=0.18), (0.08, 0.77),
+        xycoords="axes fraction", frameon=False, pad=0,
+    ))
     ax.grid(True, which="both", linestyle="--", linewidth=0.7, alpha=0.35)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     fig.tight_layout()
+    if len(close_methods) == 3:
+        # A magnified view separates the measurements using their actual
+        # coordinates, while keeping the same clean circular markers.
+        inset = ax.inset_axes([0.40, 0.29, 0.55, 0.31])
+        inset.set_facecolor("white")
+        xs = [bytes_to_gb(row_for(summary, name)["memory_mean"]) for name in close_methods]
+        ys = [row_for(summary, name)["overall_mean"] for name in close_methods]
+        xspan = max(max(xs) - min(xs), 0.001)
+        yspan = max(max(ys) - min(ys), 0.001)
+        inset.set_xlim(min(xs) - 0.2 * xspan, min(xs) + 3.7 * xspan)
+        inset.set_ylim(min(ys) - 0.45 * yspan, max(ys) + 0.6 * yspan)
+        from matplotlib.ticker import FormatStrFormatter
+        inset.set_xticks(sorted({round(min(xs), 2), round(min(xs) + 2.4 * xspan, 2)}))
+        inset.set_yticks(sorted({round(min(ys), 2), round(max(ys), 2)}))
+        inset.xaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+        inset.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+        inset.tick_params(labelsize=9, length=2, pad=1)
+        inset.set_title("Detail", fontsize=9, pad=3)
+        label_y = {"cacheback": 0.83, "recycling": 0.49, "pld-float16": 0.15}
+        for name in close_methods:
+            row = row_for(summary, name)
+            xy = (bytes_to_gb(row["memory_mean"]), row["overall_mean"])
+            inset.scatter(*xy, s=16, color=colors[name], edgecolor="none", zorder=3)
+            inset.annotate(METHOD_LABELS[name], xy, xytext=(0.43, label_y[name]),
+                           textcoords="axes fraction", fontsize=9, va="center",
+                           arrowprops={"arrowstyle": "-", "color": colors[name], "lw": 0.6})
+        # Indicate the magnified location without hiding the main points.
+        ax.indicate_inset_zoom(inset, edgecolor="#666666", alpha=0.5)
     output.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output)
+    save_paper_pdf(fig, output)
     plt.close(fig)
 
 
 def plot_specbench_radar(summary: pd.DataFrame, output: Path, dpi: int) -> None:
-    configure_matplotlib()
+    configure_paper_matplotlib()
     import matplotlib.pyplot as plt
 
     methods = [method for method in PLOT_METHODS if method in set(summary["model"])]
@@ -753,7 +901,7 @@ def plot_specbench_radar(summary: pd.DataFrame, output: Path, dpi: int) -> None:
     }
     linestyles = {"samd-origin": "--", "csam-gsamd-lazy_int32-t1": "-"}
 
-    fig, ax = plt.subplots(figsize=(6.8, 6.4), dpi=dpi, subplot_kw={"projection": "polar"})
+    fig, ax = plt.subplots(figsize=(3.5, 3.05), dpi=dpi, subplot_kw={"projection": "polar"})
     for name in plot_order:
         row = row_for(summary, name)
         values = [row[f"{key}_mean"] / max_by_key[key] for key in keys]
@@ -774,18 +922,21 @@ def plot_specbench_radar(summary: pd.DataFrame, output: Path, dpi: int) -> None:
     ax.set_theta_offset(np.pi / 2)
     ax.set_theta_direction(-1)
     ax.set_xticks(angles[:-1])
-    ax.set_xticklabels(labels, fontsize=10)
-    ax.tick_params(axis="x", pad=12)
+    ax.set_xticklabels(labels, fontsize=9)
+    ax.tick_params(axis="x", pad=4)
     ax.set_ylim(0.0, 1.18)
     ax.set_yticks([0.25, 0.50, 0.75, 1.0])
     ax.set_yticklabels([])
     ax.set_rlabel_position(92)
     ax.grid(True, linestyle="--", linewidth=0.7, alpha=0.4)
-    ax.set_title("Task-Level Speedup on Spec-Bench", pad=12, fontsize=12)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=2, frameon=True, fontsize=9)
-    fig.tight_layout()
+    fig.suptitle("Task-Level Speedup on Spec-Bench", y=0.99, fontsize=10)
+    fig.legend(*ax.get_legend_handles_labels(), loc="lower center",
+               bbox_to_anchor=(0.5, 0.01), ncol=4, frameon=False,
+               fontsize=9, columnspacing=0.65, handlelength=1.2,
+               handletextpad=0.35)
+    ax.set_position([0.18, 0.28, 0.64, 0.51])
     output.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output, bbox_inches="tight")
+    save_paper_pdf(fig, output)
     plt.close(fig)
 
 
@@ -845,7 +996,7 @@ def plot_memory_ablation(summary: pd.DataFrame, output: Path, dpi: int) -> None:
 
 
 def plot_lazy_threshold(summary: pd.DataFrame, output: Path, dpi: int) -> None:
-    configure_matplotlib()
+    configure_paper_matplotlib()
     import matplotlib.pyplot as plt
 
     series = [
@@ -855,27 +1006,29 @@ def plot_lazy_threshold(summary: pd.DataFrame, output: Path, dpi: int) -> None:
         ("csam-gsamd-lazy_int32-t", "C-SAMD", "#D62728", "*"),
     ]
     thresholds = np.array([1, 2, 3, 4, 5])
-    fig, ax = plt.subplots(figsize=(6.8, 4.6), dpi=dpi)
+    fig, ax = plt.subplots(figsize=(3.5, 2.65), dpi=dpi)
     for prefix, label, color, marker in series:
         names = [f"{prefix}{tau}" for tau in thresholds]
         memories = np.array([bytes_to_gb(row_for(summary, name)["memory_mean"]) for name in names])
         memory_stds = np.array([bytes_to_gb(row_for(summary, name)["memory_std"]) for name in names])
-        marker_size = 14 if marker == "*" else 8
-        ax.plot(thresholds, memories, marker=marker, markersize=marker_size, linewidth=2.4, color=color, label=label)
+        marker_size = 8 if marker == "*" else 4
+        ax.plot(thresholds, memories, marker=marker, markersize=marker_size, linewidth=1.2, color=color, label=label)
         ax.fill_between(thresholds, memories - memory_stds, memories + memory_stds, color=color, alpha=0.18, linewidth=0)
 
-    ax.set_xlabel("Lazy Inline Threshold", fontsize=16)
-    ax.set_ylabel("Host Memory (GB)", fontsize=16)
-    ax.set_title("Memory by Lazy Inline Threshold", pad=10, fontsize=20)
+    ax.set_xlabel("Lazy Inline Threshold", fontsize=9)
+    ax.set_ylabel("Host Memory (GB)", fontsize=9)
+    fig.suptitle("Memory by Lazy Inline Threshold", y=0.98, fontsize=10)
     ax.set_xticks(thresholds)
-    ax.tick_params(axis="both", labelsize=13)
+    ax.tick_params(axis="both", labelsize=9)
     ax.grid(True, linestyle="--", linewidth=0.7, alpha=0.35)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(loc="best", frameon=True, fontsize=11)
-    fig.tight_layout()
+    fig.legend(*ax.get_legend_handles_labels(), loc="upper center",
+               bbox_to_anchor=(0.5, 0.90), ncol=2, frameon=False,
+               fontsize=9, columnspacing=1.0, handlelength=1.5)
+    fig.subplots_adjust(left=0.16, right=0.98, bottom=0.19, top=0.69)
     output.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output, bbox_inches="tight")
+    save_paper_pdf(fig, output)
     plt.close(fig)
 
 
